@@ -10,6 +10,9 @@ import sqlite3
 import random
 import smtplib
 import logging
+import hmac
+import hashlib
+import time
 from email.message import EmailMessage
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -31,13 +34,25 @@ if _env_path.exists():
             os.environ.setdefault(k.strip(), v.strip())
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", os.urandom(32).hex())
+IS_PRODUCTION = os.environ.get("FLASK_ENV") == "production"
+app.secret_key = os.environ.get("SECRET_KEY")
+if not app.secret_key:
+    if IS_PRODUCTION:
+        raise RuntimeError("SECRET_KEY must be set in production")
+    app.secret_key = os.urandom(32).hex()
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=IS_PRODUCTION,
+    PERMANENT_SESSION_LIFETIME=timedelta(days=30),
+)
 
 # Claude AI client
 ai_client = None
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 if ANTHROPIC_API_KEY:
     ai_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+AI_MODEL = os.environ.get("AI_MODEL", "claude-haiku-5-5")
 
 DB_PATH = Path(os.environ.get("DB_PATH", Path(__file__).parent / "studyblitz.db"))
 
@@ -51,6 +66,13 @@ FREE_MAGIC_PER_MONTH = int(os.environ.get("FREE_MAGIC_PER_MONTH", 2))
 PRO_MAGIC_PER_YEAR = int(os.environ.get("PRO_MAGIC_PER_YEAR", 150))
 PRO_PRICE = os.environ.get("PRO_PRICE", "$10/year")
 MAX_NOTES_CHARS = int(os.environ.get("MAX_NOTES_CHARS", 30000))
+FREE_TUTOR_PER_MONTH = int(os.environ.get("FREE_TUTOR_PER_MONTH", 30))
+PRO_TUTOR_PER_MONTH = int(os.environ.get("PRO_TUTOR_PER_MONTH", 300))
+MAX_CHAT_CHARS = int(os.environ.get("MAX_CHAT_CHARS", 4000))
+
+# Stripe (optional): a Payment Link plus webhook for automatic Pro activation
+STRIPE_PAYMENT_LINK = os.environ.get("STRIPE_PAYMENT_LINK", "")
+STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
 
 
 # ── Database helpers ──────────────────────────────────────────────────────────
@@ -200,16 +222,31 @@ def magic_quota(user):
     else:
         start = datetime.utcnow().strftime("%Y-%m-01")
         limit, period = FREE_MAGIC_PER_MONTH, "month"
-    used = get_db().execute(
-        "SELECT COUNT(*) FROM ai_usage WHERE user_id=? AND kind='magic' AND created_at >= ?",
-        (user["id"], start.replace("T", " ")),
+    return count_usage(user["id"], "magic", start), limit, period
+
+
+def tutor_quota(user):
+    """Return (used, limit) of AI Tutor / Explain calls this calendar month."""
+    limit = PRO_TUTOR_PER_MONTH if is_pro(user) else FREE_TUTOR_PER_MONTH
+    return count_usage(user["id"], "tutor", datetime.utcnow().strftime("%Y-%m-01")), limit
+
+
+def count_usage(uid, kind, start):
+    return get_db().execute(
+        "SELECT COUNT(*) FROM ai_usage WHERE user_id=? AND kind=? AND created_at >= ?",
+        (uid, kind, start.replace("T", " ")),
     ).fetchone()[0]
-    return used, limit, period
 
 
 def magic_quota_info(user):
     used, limit, period = magic_quota(user)
     return {"used": used, "limit": limit, "period": period,
+            "remaining": max(limit - used, 0)}
+
+
+def tutor_quota_info(user):
+    used, limit = tutor_quota(user)
+    return {"used": used, "limit": limit, "period": "month",
             "remaining": max(limit - used, 0)}
 
 
@@ -228,13 +265,37 @@ def require_magic_quota(f):
     return wrapped
 
 
-def record_magic_use():
+def require_tutor_quota(f):
+    @wraps(f)
+    def wrapped(*args, **kwargs):
+        user = current_user()
+        used, limit = tutor_quota(user)
+        if used >= limit and not is_admin(user):
+            if is_pro(user):
+                msg = f"You've used all {limit} AI Tutor questions this month. They reset on the 1st."
+            else:
+                msg = f"You've used your {limit} free AI Tutor questions this month. Upgrade to keep going."
+            return jsonify(error=msg, quota_exceeded=True, plan=user["plan"]), 402
+        return f(*args, **kwargs)
+    return wrapped
+
+
+def record_usage(kind):
     db = get_db()
     db.execute(
-        "INSERT INTO ai_usage(id,user_id,kind) VALUES(?,?,'magic')",
-        (uuid.uuid4().hex[:12], session["user_id"]),
+        "INSERT INTO ai_usage(id,user_id,kind) VALUES(?,?,?)",
+        (uuid.uuid4().hex[:12], session["user_id"], kind),
     )
     db.commit()
+
+
+def activate_pro(uid):
+    expires = (datetime.utcnow() + timedelta(days=365)).isoformat()
+    db = get_db()
+    db.execute("UPDATE users SET plan='pro', plan_expires=? WHERE id=?", (expires, uid))
+    db.execute("DELETE FROM upgrade_requests WHERE user_id=?", (uid,))
+    db.commit()
+    return expires
 
 
 def send_admin_email(subject, body):
@@ -320,6 +381,7 @@ def api_signup():
         (uid, username, email, generate_password_hash(password)),
     )
     db.commit()
+    session.permanent = True
     session["user_id"] = uid
     return jsonify(ok=True, user={"id": uid, "username": username})
 
@@ -335,6 +397,7 @@ def api_login():
     ).fetchone()
     if not user or not check_password_hash(user["pw_hash"], password):
         return jsonify(error="Invalid credentials"), 401
+    session.permanent = True
     session["user_id"] = user["id"]
     return jsonify(ok=True, user={"id": user["id"], "username": user["username"]})
 
@@ -356,8 +419,9 @@ def api_me():
         id=u["id"], username=u["username"], streak_days=u["streak_days"],
         is_admin=is_admin(u), plan="pro" if is_pro(u) else "free",
         plan_expires=u["plan_expires"], upgrade_requested=bool(pending),
-        magic=magic_quota_info(u), pro_price=PRO_PRICE,
-        pro_magic_per_year=PRO_MAGIC_PER_YEAR,
+        magic=magic_quota_info(u), tutor=tutor_quota_info(u), pro_price=PRO_PRICE,
+        pro_magic_per_year=PRO_MAGIC_PER_YEAR, pro_tutor_per_month=PRO_TUTOR_PER_MONTH,
+        payment_link=STRIPE_PAYMENT_LINK,
     )
 
 
@@ -399,9 +463,11 @@ def api_admin_users():
                   (SELECT COUNT(*) FROM ai_usage a WHERE a.user_id=u.id AND a.kind='magic') AS magic_total,
                   (SELECT COUNT(*) FROM ai_usage a WHERE a.user_id=u.id AND a.kind='magic'
                       AND a.created_at >= ?) AS magic_month,
+                  (SELECT COUNT(*) FROM ai_usage a WHERE a.user_id=u.id AND a.kind='tutor'
+                      AND a.created_at >= ?) AS tutor_month,
                   (SELECT MAX(r.created_at) FROM upgrade_requests r WHERE r.user_id=u.id) AS upgrade_requested_at
            FROM users u ORDER BY u.created_at DESC""",
-        (month_start,),
+        (month_start, month_start),
     ).fetchall()
     return jsonify([dict(r) for r in rows])
 
@@ -414,13 +480,55 @@ def api_admin_set_plan(uid):
     plan = d.get("plan")
     if plan not in ("free", "pro"):
         return jsonify(error="Invalid plan"), 400
-    expires = (datetime.utcnow() + timedelta(days=365)).isoformat() if plan == "pro" else None
-    db = get_db()
-    db.execute("UPDATE users SET plan=?, plan_expires=? WHERE id=?", (plan, expires, uid))
     if plan == "pro":
-        db.execute("DELETE FROM upgrade_requests WHERE user_id=?", (uid,))
-    db.commit()
+        expires = activate_pro(uid)
+    else:
+        expires = None
+        db = get_db()
+        db.execute("UPDATE users SET plan='free', plan_expires=NULL WHERE id=?", (uid,))
+        db.commit()
     return jsonify(ok=True, plan=plan, plan_expires=expires)
+
+
+# ── Stripe webhook ────────────────────────────────────────────────────────────
+
+def verify_stripe_signature(payload, header, secret, tolerance=300):
+    pairs = [p.split("=", 1) for p in header.split(",") if "=" in p]
+    ts = next((v for k, v in pairs if k == "t"), "")
+    sigs = [v for k, v in pairs if k == "v1"]
+    if not ts.isdigit() or abs(time.time() - int(ts)) > tolerance:
+        return False
+    expected = hmac.new(secret.encode(), f"{ts}.".encode() + payload, hashlib.sha256).hexdigest()
+    return any(hmac.compare_digest(expected, s) for s in sigs)
+
+
+@app.route("/api/stripe-webhook", methods=["POST"])
+def api_stripe_webhook():
+    """Activate Pro when a Stripe Payment Link checkout completes."""
+    if not STRIPE_WEBHOOK_SECRET:
+        return jsonify(error="Not configured"), 404
+    payload = request.get_data()
+    if not verify_stripe_signature(payload, request.headers.get("Stripe-Signature", ""), STRIPE_WEBHOOK_SECRET):
+        return jsonify(error="Bad signature"), 400
+    event = json.loads(payload)
+    if event.get("type") != "checkout.session.completed":
+        return jsonify(ok=True)
+    obj = event["data"]["object"]
+    db = get_db()
+    user = None
+    if obj.get("client_reference_id"):
+        user = db.execute("SELECT * FROM users WHERE id=?", (obj["client_reference_id"],)).fetchone()
+    email = ((obj.get("customer_details") or {}).get("email") or "").lower()
+    if not user and email:
+        user = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+    if not user:
+        send_admin_email("StudyBlitz payment with no matching user",
+                         f"A Stripe payment completed but no user matched.\nEmail: {email}\nSession: {obj.get('id')}")
+        return jsonify(ok=True)
+    activate_pro(user["id"])
+    send_admin_email(f"StudyBlitz: {user['username']} upgraded to Pro",
+                     f"{user['username']} <{user['email']}> paid via Stripe and was upgraded automatically.")
+    return jsonify(ok=True)
 
 
 # ── Sets API ──────────────────────────────────────────────────────────────────
@@ -686,6 +794,29 @@ def require_ai(f):
     return wrapped
 
 
+class AIRefusal(Exception):
+    pass
+
+
+def ai_text(**kwargs):
+    """Call Claude and return the response text (thinking blocks are skipped)."""
+    msg = ai_client.messages.create(model=AI_MODEL, output_config={"effort": "low"}, **kwargs)
+    if msg.stop_reason == "refusal":
+        raise AIRefusal()
+    return "".join(b.text for b in msg.content if b.type == "text").strip()
+
+
+@app.errorhandler(AIRefusal)
+def handle_ai_refusal(e):
+    return jsonify(error="The AI couldn't help with that request. Try rephrasing it."), 422
+
+
+@app.errorhandler(anthropic.APIError)
+def handle_ai_error(e):
+    logging.exception("Anthropic API error")
+    return jsonify(error="The AI service is busy right now. Please try again in a moment."), 503
+
+
 @app.route("/api/generate-cards", methods=["POST"])
 @login_required
 @require_ai
@@ -701,9 +832,8 @@ def api_generate_cards():
     if len(notes) > MAX_NOTES_CHARS:
         return jsonify(error=f"Notes are too long — keep them under {MAX_NOTES_CHARS:,} characters."), 400
 
-    msg = ai_client.messages.create(
-        model="claude-haiku-4-5-20251001",
-        max_tokens=4000,
+    text = ai_text(
+        max_tokens=10000,
         messages=[{"role": "user", "content": f"""You are a study assistant. Create exactly {num_cards} flashcards from these notes.
 Each flashcard should test one key concept, term, or fact.
 
@@ -714,15 +844,20 @@ Notes:
 {notes}"""}],
     )
     try:
-        text = msg.content[0].text.strip()
         if text.startswith("```"):
             text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
         cards = json.loads(text)
         if not isinstance(cards, list):
             raise ValueError("Not a list")
+        cards = [
+            {"term": str(c["term"]).strip(), "definition": str(c["definition"]).strip()}
+            for c in cards if isinstance(c, dict) and c.get("term") and c.get("definition")
+        ]
+        if not cards:
+            raise ValueError("No cards")
     except Exception:
         return jsonify(error="AI returned invalid format. Try again."), 500
-    record_magic_use()
+    record_usage("magic")
 
     # auto-create the set if title provided
     if title:
@@ -756,9 +891,8 @@ def api_generate_summary():
     if len(notes) > MAX_NOTES_CHARS:
         return jsonify(error=f"Notes are too long — keep them under {MAX_NOTES_CHARS:,} characters."), 400
 
-    msg = ai_client.messages.create(
-        model="claude-haiku-4-5-20251001",
-        max_tokens=3000,
+    summary = ai_text(
+        max_tokens=8000,
         messages=[{"role": "user", "content": f"""Create a concise study guide from these notes. Format it with:
 - A brief overview (2-3 sentences)
 - Key concepts as bullet points with bold terms
@@ -770,13 +904,14 @@ Use markdown formatting. Be thorough but concise.
 Notes:
 {notes}"""}],
     )
-    record_magic_use()
-    return jsonify(ok=True, summary=msg.content[0].text)
+    record_usage("magic")
+    return jsonify(ok=True, summary=summary)
 
 
 @app.route("/api/chat", methods=["POST"])
 @login_required
 @require_ai
+@require_tutor_quota
 def api_chat():
     """AI homework help / Q-Chat: ask questions, get explanations."""
     d = request.get_json(force=True)
@@ -785,33 +920,37 @@ def api_chat():
 
     system_prompt = "You are StudyBlitz AI, a friendly and knowledgeable study tutor. Help students understand concepts, solve problems, and learn effectively. Give clear, step-by-step explanations. Use examples when helpful. If a student is wrong, gently guide them to the right answer rather than just giving it away."
     if context:
-        system_prompt += f"\n\nThe student is currently studying this set:\n{context}"
+        system_prompt += f"\n\nThe student is currently studying this set:\n{str(context)[:MAX_NOTES_CHARS]}"
 
     api_messages = []
     for m in messages[-20:]:  # keep last 20 messages
-        api_messages.append({"role": m["role"], "content": m["content"]})
+        if m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str):
+            api_messages.append({"role": m["role"], "content": m["content"][:MAX_CHAT_CHARS]})
 
-    msg = ai_client.messages.create(
-        model="claude-haiku-4-5-20251001",
-        max_tokens=2000,
+    if not api_messages or api_messages[-1]["role"] != "user":
+        return jsonify(error="Ask a question first."), 400
+
+    reply = ai_text(
+        max_tokens=4000,
         system=system_prompt,
         messages=api_messages,
     )
-    return jsonify(ok=True, reply=msg.content[0].text)
+    record_usage("tutor")
+    return jsonify(ok=True, reply=reply, tutor=tutor_quota_info(current_user()))
 
 
 @app.route("/api/explain-card", methods=["POST"])
 @login_required
 @require_ai
+@require_tutor_quota
 def api_explain_card():
     """Get a detailed explanation of a flashcard term."""
     d = request.get_json(force=True)
-    term = d.get("term", "")
-    definition = d.get("definition", "")
+    term = str(d.get("term", ""))[:500]
+    definition = str(d.get("definition", ""))[:2000]
 
-    msg = ai_client.messages.create(
-        model="claude-haiku-4-5-20251001",
-        max_tokens=1500,
+    explanation = ai_text(
+        max_tokens=4000,
         messages=[{"role": "user", "content": f"""Explain this concept in a way that helps a student deeply understand it:
 
 Term: {term}
@@ -825,10 +964,11 @@ Provide:
 
 Keep it concise but thorough."""}],
     )
-    return jsonify(ok=True, explanation=msg.content[0].text)
+    record_usage("tutor")
+    return jsonify(ok=True, explanation=explanation, tutor=tutor_quota_info(current_user()))
 
 
 if __name__ == "__main__":
-    debug = os.environ.get("FLASK_ENV") != "production"
+    debug = not IS_PRODUCTION
     port = int(os.environ.get("PORT", 5055))
     app.run(debug=debug, host="0.0.0.0", port=port)

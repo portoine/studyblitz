@@ -28,7 +28,7 @@ function showView(name) {
   if (name === "dashboard") loadSets();
   if (name === "explore") loadExplore();
   if (name === "create") resetCreateForm();
-  if (name === "magic") refreshMe();
+  if (name === "magic" || name === "chat") refreshMe();
   if (name === "admin") loadAdminUsers();
 }
 
@@ -91,6 +91,12 @@ function renderQuota() {
   }
   el.innerHTML = html;
   el.classList.toggle("magic-quota-empty", m.remaining === 0);
+
+  const t = me.tutor;
+  const tEl = document.getElementById("tutor-quota");
+  tEl.innerHTML = `<strong>${t.remaining}</strong> of ${t.limit} AI Tutor questions left this month` +
+    (me.plan !== "pro" && !me.upgrade_requested ? ` <button class="btn-link" onclick="openUpgrade()">Upgrade</button>` : "");
+  tEl.classList.toggle("magic-quota-empty", t.remaining === 0);
 }
 
 function openUpgrade(reason) {
@@ -98,10 +104,12 @@ function openUpgrade(reason) {
     reason || `You get ${me.magic.limit} free Magic Notes each month.`;
   document.getElementById("upgrade-perks").innerHTML = `
     <li><strong>${me.pro_magic_per_year} Magic Notes</strong> per year (flashcards or study guides)</li>
+    <li><strong>${me.pro_tutor_per_month} AI Tutor questions</strong> per month</li>
     <li>Only <strong>${esc(me.pro_price)}</strong></li>`;
-  const done = me.upgrade_requested;
+  const done = me.upgrade_requested && !me.payment_link;
   document.getElementById("upgrade-done").style.display = done ? "block" : "none";
   document.getElementById("upgrade-btn").style.display = done ? "none" : "";
+  document.getElementById("upgrade-btn").textContent = me.payment_link ? "Pay with card" : "Upgrade";
   document.getElementById("upgrade-modal").style.display = "flex";
 }
 
@@ -112,6 +120,13 @@ function closeUpgrade() {
 async function requestUpgrade() {
   const btn = document.getElementById("upgrade-btn");
   btn.disabled = true;
+  if (me.payment_link) {
+    // Stripe Payment Link; the webhook activates Pro using client_reference_id
+    const url = new URL(me.payment_link);
+    url.searchParams.set("client_reference_id", me.id);
+    location.href = url.toString();
+    return;
+  }
   try {
     await api("/api/upgrade-request", { method: "POST" });
     me.upgrade_requested = true;
@@ -125,7 +140,7 @@ async function requestUpgrade() {
   }
 }
 
-function handleMagicError(e, fallback) {
+function handleAIError(e, fallback = "Something went wrong. Try again.") {
   if (e.data && e.data.quota_exceeded) {
     refreshMe();
     if (me.plan === "pro") alert(e.message);
@@ -144,11 +159,13 @@ async function loadAdminUsers() {
   const pro = adminUsers.filter(u => u.plan === "pro").length;
   const pending = adminUsers.filter(u => u.upgrade_requested_at).length;
   const magicMonth = adminUsers.reduce((n, u) => n + u.magic_month, 0);
+  const tutorMonth = adminUsers.reduce((n, u) => n + u.tutor_month, 0);
   document.getElementById("admin-stats").innerHTML = `
     <div class="admin-stat"><span>${adminUsers.length}</span>Users</div>
     <div class="admin-stat"><span>${pro}</span>Pro</div>
     <div class="admin-stat"><span>${pending}</span>Upgrade requests</div>
-    <div class="admin-stat"><span>${magicMonth}</span>Magic Notes this month</div>`;
+    <div class="admin-stat"><span>${magicMonth}</span>Magic Notes this month</div>
+    <div class="admin-stat"><span>${tutorMonth}</span>Tutor questions this month</div>`;
   renderAdminUsers();
 }
 
@@ -164,12 +181,13 @@ function renderAdminUsers() {
       <td>${day(u.last_study)}</td>
       <td>${u.set_count}</td>
       <td>${u.magic_month} / ${u.magic_total}</td>
+      <td>${u.tutor_month}</td>
       <td>${u.plan === "pro" ? `<span class="plan-badge">PRO</span><div class="text-muted">until ${day(u.plan_expires)}</div>`
             : u.upgrade_requested_at ? `Free<div class="text-warning">Requested ${day(u.upgrade_requested_at)}</div>` : "Free"}</td>
       <td>${u.plan === "pro"
             ? `<button class="btn-secondary btn-sm" onclick="setUserPlan('${u.id}','free')">Set free</button>`
             : `<button class="btn-primary btn-sm" onclick="setUserPlan('${u.id}','pro')">Make Pro</button>`}</td>
-    </tr>`).join("") || `<tr><td colspan="7" class="text-muted">No users match.</td></tr>`;
+    </tr>`).join("") || `<tr><td colspan="8" class="text-muted">No users match.</td></tr>`;
 }
 
 async function setUserPlan(id, plan) {
@@ -796,7 +814,7 @@ async function generateCards() {
     }
     refreshMe();
   } catch (e) {
-    handleMagicError(e, "Failed to generate cards. Try again.");
+    handleAIError(e, "Failed to generate cards. Try again.");
   } finally {
     document.getElementById("magic-loading").style.display = "none";
     document.getElementById("magic-cards-btn").disabled = false;
@@ -822,7 +840,7 @@ async function generateSummary() {
     box.innerHTML = markdownToHtml(res.summary);
     refreshMe();
   } catch (e) {
-    handleMagicError(e, "Failed to generate summary. Try again.");
+    handleAIError(e, "Failed to generate summary. Try again.");
   } finally {
     document.getElementById("magic-loading").style.display = "none";
     document.getElementById("magic-summary-btn").disabled = false;
@@ -869,8 +887,12 @@ async function sendChat() {
     });
     chatMessages.push({ role: "assistant", content: res.reply });
     typingEl.querySelector(".chat-bubble").textContent = res.reply;
+    me.tutor = res.tutor;
+    renderQuota();
   } catch (e) {
-    typingEl.querySelector(".chat-bubble").textContent = "Sorry, I couldn't respond. Check that AI features are configured.";
+    chatMessages.pop();
+    typingEl.querySelector(".chat-bubble").textContent = e.message || "Sorry, I couldn't respond. Try again.";
+    if (e.data && e.data.quota_exceeded) handleAIError(e);
   }
   scrollChat();
 }
@@ -933,8 +955,10 @@ async function explainCard(term, definition, btn) {
       `<div style="white-space:pre-wrap">${esc(res.explanation)}</div>` +
       `<button class="btn-collapse" onclick="this.parentElement.remove()">Collapse</button>`;
     row.after(div);
+    me.tutor = res.tutor;
+    renderQuota();
   } catch (e) {
-    alert("Could not explain card. Check AI configuration.");
+    handleAIError(e, "Could not explain card. Try again.");
   } finally {
     btn.disabled = false;
     btn.textContent = "Explain";
