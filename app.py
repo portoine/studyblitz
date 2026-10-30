@@ -8,6 +8,9 @@ import json
 import uuid
 import sqlite3
 import random
+import smtplib
+import logging
+from email.message import EmailMessage
 from datetime import datetime, timedelta
 from pathlib import Path
 from functools import wraps
@@ -36,7 +39,18 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 if ANTHROPIC_API_KEY:
     ai_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 
-DB_PATH = Path(__file__).parent / "studyblitz.db"
+DB_PATH = Path(os.environ.get("DB_PATH", Path(__file__).parent / "studyblitz.db"))
+
+# Admins & plan limits
+ADMIN_EMAILS = {
+    e.strip().lower()
+    for e in os.environ.get("ADMIN_EMAILS", "portoine@gmail.com").split(",")
+    if e.strip()
+}
+FREE_MAGIC_PER_MONTH = int(os.environ.get("FREE_MAGIC_PER_MONTH", 2))
+PRO_MAGIC_PER_YEAR = int(os.environ.get("PRO_MAGIC_PER_YEAR", 150))
+PRO_PRICE = os.environ.get("PRO_PRICE", "$10/year")
+MAX_NOTES_CHARS = int(os.environ.get("MAX_NOTES_CHARS", 30000))
 
 
 # ── Database helpers ──────────────────────────────────────────────────────────
@@ -105,10 +119,29 @@ def init_db():
         time_secs   REAL,
         created_at  TEXT NOT NULL DEFAULT (datetime('now'))
     );
+    CREATE TABLE IF NOT EXISTS ai_usage (
+        id          TEXT PRIMARY KEY,
+        user_id     TEXT NOT NULL REFERENCES users(id),
+        kind        TEXT NOT NULL,
+        created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS upgrade_requests (
+        id          TEXT PRIMARY KEY,
+        user_id     TEXT NOT NULL REFERENCES users(id),
+        created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_ai_usage_user ON ai_usage(user_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_cards_set ON cards(set_id);
     CREATE INDEX IF NOT EXISTS idx_progress_user ON progress(user_id);
     CREATE INDEX IF NOT EXISTS idx_scores_user_set ON scores(user_id, set_id);
     """)
+    # migrations for columns added after launch
+    cols = {r[1] for r in db.execute("PRAGMA table_info(users)")}
+    if "plan" not in cols:
+        db.execute("ALTER TABLE users ADD COLUMN plan TEXT NOT NULL DEFAULT 'free'")
+    if "plan_expires" not in cols:
+        db.execute("ALTER TABLE users ADD COLUMN plan_expires TEXT")
+    db.commit()
     db.close()
 
 
@@ -133,6 +166,98 @@ def login_required(f):
             return redirect(url_for("login_page"))
         return f(*args, **kwargs)
     return wrapped
+
+
+def is_admin(user):
+    return bool(user) and user["email"].lower() in ADMIN_EMAILS
+
+
+def admin_required(f):
+    @wraps(f)
+    def wrapped(*args, **kwargs):
+        if not is_admin(current_user()):
+            return jsonify(error="Not found"), 404
+        return f(*args, **kwargs)
+    return wrapped
+
+
+# ── Plans & Magic Notes quota ─────────────────────────────────────────────────
+
+def is_pro(user):
+    return user["plan"] == "pro" and (
+        not user["plan_expires"] or user["plan_expires"] > datetime.utcnow().isoformat()
+    )
+
+
+def magic_quota(user):
+    """Return (used, limit, period) for the user's current Magic Notes period."""
+    if is_pro(user):
+        if user["plan_expires"]:
+            start = (datetime.fromisoformat(user["plan_expires"]) - timedelta(days=365)).isoformat()
+        else:
+            start = (datetime.utcnow() - timedelta(days=365)).isoformat()
+        limit, period = PRO_MAGIC_PER_YEAR, "year"
+    else:
+        start = datetime.utcnow().strftime("%Y-%m-01")
+        limit, period = FREE_MAGIC_PER_MONTH, "month"
+    used = get_db().execute(
+        "SELECT COUNT(*) FROM ai_usage WHERE user_id=? AND kind='magic' AND created_at >= ?",
+        (user["id"], start.replace("T", " ")),
+    ).fetchone()[0]
+    return used, limit, period
+
+
+def magic_quota_info(user):
+    used, limit, period = magic_quota(user)
+    return {"used": used, "limit": limit, "period": period,
+            "remaining": max(limit - used, 0)}
+
+
+def require_magic_quota(f):
+    @wraps(f)
+    def wrapped(*args, **kwargs):
+        user = current_user()
+        used, limit, period = magic_quota(user)
+        if used >= limit and not is_admin(user):
+            if is_pro(user):
+                msg = f"You've used all {limit} Magic Notes for this year."
+            else:
+                msg = f"You've used your {limit} free Magic Notes this month. Upgrade to keep going."
+            return jsonify(error=msg, quota_exceeded=True, plan=user["plan"]), 402
+        return f(*args, **kwargs)
+    return wrapped
+
+
+def record_magic_use():
+    db = get_db()
+    db.execute(
+        "INSERT INTO ai_usage(id,user_id,kind) VALUES(?,?,'magic')",
+        (uuid.uuid4().hex[:12], session["user_id"]),
+    )
+    db.commit()
+
+
+def send_admin_email(subject, body):
+    """Email the admins via SMTP. Returns True if sent."""
+    host = os.environ.get("SMTP_HOST")
+    if not host:
+        logging.warning("SMTP not configured; email not sent: %s", subject)
+        return False
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER")
+    msg["To"] = ", ".join(sorted(ADMIN_EMAILS))
+    msg.set_content(body)
+    try:
+        with smtplib.SMTP(host, int(os.environ.get("SMTP_PORT", 587)), timeout=10) as smtp:
+            smtp.starttls()
+            if os.environ.get("SMTP_USER"):
+                smtp.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASSWORD", ""))
+            smtp.send_message(msg)
+        return True
+    except Exception:
+        logging.exception("Failed to send admin email")
+        return False
 
 
 # ── Page routes ───────────────────────────────────────────────────────────────
@@ -224,7 +349,78 @@ def api_logout():
 @login_required
 def api_me():
     u = current_user()
-    return jsonify(id=u["id"], username=u["username"], streak_days=u["streak_days"])
+    pending = get_db().execute(
+        "SELECT 1 FROM upgrade_requests WHERE user_id=?", (u["id"],)
+    ).fetchone()
+    return jsonify(
+        id=u["id"], username=u["username"], streak_days=u["streak_days"],
+        is_admin=is_admin(u), plan="pro" if is_pro(u) else "free",
+        plan_expires=u["plan_expires"], upgrade_requested=bool(pending),
+        magic=magic_quota_info(u), pro_price=PRO_PRICE,
+        pro_magic_per_year=PRO_MAGIC_PER_YEAR,
+    )
+
+
+@app.route("/api/upgrade-request", methods=["POST"])
+@login_required
+def api_upgrade_request():
+    u = current_user()
+    db = get_db()
+    if db.execute("SELECT 1 FROM upgrade_requests WHERE user_id=?", (u["id"],)).fetchone():
+        return jsonify(ok=True)
+    db.execute(
+        "INSERT INTO upgrade_requests(id,user_id) VALUES(?,?)",
+        (uuid.uuid4().hex[:12], u["id"]),
+    )
+    db.commit()
+    used, limit, period = magic_quota(u)
+    send_admin_email(
+        f"StudyBlitz upgrade request: {u['username']}",
+        f"{u['username']} <{u['email']}> wants to upgrade to Pro ({PRO_PRICE}).\n\n"
+        f"Signed up: {u['created_at']}\n"
+        f"Magic Notes used this {period}: {used}/{limit}\n\n"
+        f"Activate them from the Admin page once payment is sorted.",
+    )
+    return jsonify(ok=True)
+
+
+# ── Admin API ─────────────────────────────────────────────────────────────────
+
+@app.route("/api/admin/users")
+@login_required
+@admin_required
+def api_admin_users():
+    db = get_db()
+    month_start = datetime.utcnow().strftime("%Y-%m-01")
+    rows = db.execute(
+        """SELECT u.id, u.username, u.email, u.created_at, u.last_study, u.streak_days,
+                  u.plan, u.plan_expires,
+                  (SELECT COUNT(*) FROM sets s WHERE s.user_id=u.id) AS set_count,
+                  (SELECT COUNT(*) FROM ai_usage a WHERE a.user_id=u.id AND a.kind='magic') AS magic_total,
+                  (SELECT COUNT(*) FROM ai_usage a WHERE a.user_id=u.id AND a.kind='magic'
+                      AND a.created_at >= ?) AS magic_month,
+                  (SELECT MAX(r.created_at) FROM upgrade_requests r WHERE r.user_id=u.id) AS upgrade_requested_at
+           FROM users u ORDER BY u.created_at DESC""",
+        (month_start,),
+    ).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/admin/users/<uid>/plan", methods=["POST"])
+@login_required
+@admin_required
+def api_admin_set_plan(uid):
+    d = request.get_json(force=True)
+    plan = d.get("plan")
+    if plan not in ("free", "pro"):
+        return jsonify(error="Invalid plan"), 400
+    expires = (datetime.utcnow() + timedelta(days=365)).isoformat() if plan == "pro" else None
+    db = get_db()
+    db.execute("UPDATE users SET plan=?, plan_expires=? WHERE id=?", (plan, expires, uid))
+    if plan == "pro":
+        db.execute("DELETE FROM upgrade_requests WHERE user_id=?", (uid,))
+    db.commit()
+    return jsonify(ok=True, plan=plan, plan_expires=expires)
 
 
 # ── Sets API ──────────────────────────────────────────────────────────────────
@@ -493,6 +689,7 @@ def require_ai(f):
 @app.route("/api/generate-cards", methods=["POST"])
 @login_required
 @require_ai
+@require_magic_quota
 def api_generate_cards():
     """Magic Notes: paste notes/text and AI generates flashcards."""
     d = request.get_json(force=True)
@@ -501,6 +698,8 @@ def api_generate_cards():
     num_cards = min(int(d.get("num_cards", 20)), 50)
     if not notes or len(notes) < 20:
         return jsonify(error="Paste at least a few sentences of notes."), 400
+    if len(notes) > MAX_NOTES_CHARS:
+        return jsonify(error=f"Notes are too long — keep them under {MAX_NOTES_CHARS:,} characters."), 400
 
     msg = ai_client.messages.create(
         model="claude-haiku-4-5-20251001",
@@ -523,6 +722,7 @@ Notes:
             raise ValueError("Not a list")
     except Exception:
         return jsonify(error="AI returned invalid format. Try again."), 500
+    record_magic_use()
 
     # auto-create the set if title provided
     if title:
@@ -546,12 +746,15 @@ Notes:
 @app.route("/api/generate-summary", methods=["POST"])
 @login_required
 @require_ai
+@require_magic_quota
 def api_generate_summary():
     """Generate a study guide summary from notes."""
     d = request.get_json(force=True)
     notes = (d.get("notes") or "").strip()
     if not notes or len(notes) < 20:
         return jsonify(error="Paste at least a few sentences of notes."), 400
+    if len(notes) > MAX_NOTES_CHARS:
+        return jsonify(error=f"Notes are too long — keep them under {MAX_NOTES_CHARS:,} characters."), 400
 
     msg = ai_client.messages.create(
         model="claude-haiku-4-5-20251001",
@@ -567,6 +770,7 @@ Use markdown formatting. Be thorough but concise.
 Notes:
 {notes}"""}],
     )
+    record_magic_use()
     return jsonify(ok=True, summary=msg.content[0].text)
 
 

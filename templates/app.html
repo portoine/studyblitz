@@ -16,9 +16,11 @@
     <button class="nav-btn" onclick="showView('create')">+ Create</button>
     <button class="nav-btn nav-btn-ai" onclick="showView('magic')">Magic Notes</button>
     <button class="nav-btn nav-btn-ai" onclick="showView('chat')">AI Tutor</button>
+    <button class="nav-btn" id="nav-admin-btn" style="display:none" onclick="showView('admin')">Admin</button>
   </div>
   <div class="nav-right">
     <span class="streak" id="streak-badge"></span>
+    <span class="plan-badge" id="plan-badge"></span>
     <span class="nav-user" id="nav-username"></span>
     <button class="nav-btn btn-sm" onclick="logout()">Log out</button>
   </div>
@@ -180,7 +182,8 @@
   <!-- Magic Notes -->
   <section id="view-magic" class="view" style="display:none">
     <h2>Magic Notes</h2>
-    <p class="text-muted" style="margin-bottom:20px">Paste your class notes, textbook text, or any study material. AI will instantly generate flashcards and a study guide.</p>
+    <p class="text-muted" style="margin-bottom:12px">Paste your class notes, textbook text, or any study material. AI will instantly generate flashcards and a study guide.</p>
+    <div class="magic-quota" id="magic-quota"></div>
     <div class="magic-form">
       <input type="text" id="magic-title" placeholder="Set title (e.g. Bio Ch. 5 — Cell Division)" class="magic-input">
       <textarea id="magic-notes" rows="10" placeholder="Paste your notes here... (lecture notes, textbook excerpts, article text, etc.)"></textarea>
@@ -230,6 +233,37 @@
       </div>
     </div>
   </section>
+
+  <!-- Admin -->
+  <section id="view-admin" class="view" style="display:none">
+    <h2>Admin — Users</h2>
+    <div class="admin-stats" id="admin-stats"></div>
+    <div class="search-bar">
+      <input type="text" id="admin-search" placeholder="Filter by username or email..." oninput="renderAdminUsers()">
+    </div>
+    <div class="admin-table-wrap">
+      <table class="admin-table">
+        <thead>
+          <tr><th>User</th><th>Joined</th><th>Last study</th><th>Sets</th><th>Magic (mo / total)</th><th>Plan</th><th></th></tr>
+        </thead>
+        <tbody id="admin-users"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Upgrade modal -->
+  <div class="modal-overlay" id="upgrade-modal" style="display:none" onclick="if(event.target===this)closeUpgrade()">
+    <div class="modal">
+      <h3>Upgrade to StudyBlitz Pro</h3>
+      <p class="text-muted" id="upgrade-reason"></p>
+      <ul class="upgrade-perks" id="upgrade-perks"></ul>
+      <div id="upgrade-done" class="upgrade-done" style="display:none">Thanks! We've got your request and will be in touch by email shortly.</div>
+      <div class="modal-actions">
+        <button class="btn-secondary" onclick="closeUpgrade()">Not now</button>
+        <button class="btn-primary" id="upgrade-btn" onclick="requestUpgrade()">Upgrade</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Walkthrough overlay -->
   <div id="walkthrough-overlay" class="walkthrough-overlay" style="display:none">

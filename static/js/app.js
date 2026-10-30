@@ -2,6 +2,7 @@
 
 let currentSetId = null;
 let currentSetData = null;
+let me = null;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -12,7 +13,11 @@ async function api(url, opts = {}) {
   }
   const res = await fetch(url, opts);
   const data = await res.json();
-  if (!res.ok && data.error) throw new Error(data.error);
+  if (!res.ok && data.error) {
+    const err = new Error(data.error);
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -23,6 +28,8 @@ function showView(name) {
   if (name === "dashboard") loadSets();
   if (name === "explore") loadExplore();
   if (name === "create") resetCreateForm();
+  if (name === "magic") refreshMe();
+  if (name === "admin") loadAdminUsers();
 }
 
 function shuffle(arr) {
@@ -38,9 +45,10 @@ function shuffle(arr) {
 
 (async function init() {
   try {
-    const me = await api("/api/me");
+    await refreshMe();
     document.getElementById("nav-username").textContent = me.username;
     document.getElementById("streak-badge").textContent = me.streak_days > 0 ? `${me.streak_days} day streak` : "";
+    if (me.is_admin) document.getElementById("nav-admin-btn").style.display = "";
 
     // route based on path
     const path = location.pathname;
@@ -62,6 +70,115 @@ function shuffle(arr) {
     location.href = "/login";
   }
 })();
+
+// ── Plan / quota ─────────────────────────────────────────────────────────────
+
+async function refreshMe() {
+  me = await api("/api/me");
+  renderQuota();
+}
+
+function renderQuota() {
+  const m = me.magic;
+  document.getElementById("plan-badge").textContent = me.plan === "pro" ? "PRO" : "";
+  const el = document.getElementById("magic-quota");
+  const periodLabel = m.period === "year" ? "this year" : "this month";
+  let html = `<strong>${m.remaining}</strong> of ${m.limit} Magic Notes left ${periodLabel}`;
+  if (me.plan !== "pro") {
+    html += me.upgrade_requested
+      ? ` <span class="text-muted">· Upgrade requested</span>`
+      : ` <button class="btn-link" onclick="openUpgrade()">Upgrade</button>`;
+  }
+  el.innerHTML = html;
+  el.classList.toggle("magic-quota-empty", m.remaining === 0);
+}
+
+function openUpgrade(reason) {
+  document.getElementById("upgrade-reason").textContent =
+    reason || `You get ${me.magic.limit} free Magic Notes each month.`;
+  document.getElementById("upgrade-perks").innerHTML = `
+    <li><strong>${me.pro_magic_per_year} Magic Notes</strong> per year (flashcards or study guides)</li>
+    <li>Only <strong>${esc(me.pro_price)}</strong></li>`;
+  const done = me.upgrade_requested;
+  document.getElementById("upgrade-done").style.display = done ? "block" : "none";
+  document.getElementById("upgrade-btn").style.display = done ? "none" : "";
+  document.getElementById("upgrade-modal").style.display = "flex";
+}
+
+function closeUpgrade() {
+  document.getElementById("upgrade-modal").style.display = "none";
+}
+
+async function requestUpgrade() {
+  const btn = document.getElementById("upgrade-btn");
+  btn.disabled = true;
+  try {
+    await api("/api/upgrade-request", { method: "POST" });
+    me.upgrade_requested = true;
+    document.getElementById("upgrade-done").style.display = "block";
+    btn.style.display = "none";
+    renderQuota();
+  } catch (e) {
+    alert(e.message || "Something went wrong. Try again.");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function handleMagicError(e, fallback) {
+  if (e.data && e.data.quota_exceeded) {
+    refreshMe();
+    if (me.plan === "pro") alert(e.message);
+    else openUpgrade(e.message);
+  } else {
+    alert(e.message || fallback);
+  }
+}
+
+// ── Admin ────────────────────────────────────────────────────────────────────
+
+let adminUsers = [];
+
+async function loadAdminUsers() {
+  adminUsers = await api("/api/admin/users");
+  const pro = adminUsers.filter(u => u.plan === "pro").length;
+  const pending = adminUsers.filter(u => u.upgrade_requested_at).length;
+  const magicMonth = adminUsers.reduce((n, u) => n + u.magic_month, 0);
+  document.getElementById("admin-stats").innerHTML = `
+    <div class="admin-stat"><span>${adminUsers.length}</span>Users</div>
+    <div class="admin-stat"><span>${pro}</span>Pro</div>
+    <div class="admin-stat"><span>${pending}</span>Upgrade requests</div>
+    <div class="admin-stat"><span>${magicMonth}</span>Magic Notes this month</div>`;
+  renderAdminUsers();
+}
+
+function renderAdminUsers() {
+  const q = document.getElementById("admin-search").value.trim().toLowerCase();
+  const rows = adminUsers.filter(u =>
+    !q || u.username.toLowerCase().includes(q) || u.email.toLowerCase().includes(q));
+  const day = s => s ? s.slice(0, 10) : "—";
+  document.getElementById("admin-users").innerHTML = rows.map(u => `
+    <tr>
+      <td><strong>${esc(u.username)}</strong><div class="text-muted">${esc(u.email)}</div></td>
+      <td>${day(u.created_at)}</td>
+      <td>${day(u.last_study)}</td>
+      <td>${u.set_count}</td>
+      <td>${u.magic_month} / ${u.magic_total}</td>
+      <td>${u.plan === "pro" ? `<span class="plan-badge">PRO</span><div class="text-muted">until ${day(u.plan_expires)}</div>`
+            : u.upgrade_requested_at ? `Free<div class="text-warning">Requested ${day(u.upgrade_requested_at)}</div>` : "Free"}</td>
+      <td>${u.plan === "pro"
+            ? `<button class="btn-secondary btn-sm" onclick="setUserPlan('${u.id}','free')">Set free</button>`
+            : `<button class="btn-primary btn-sm" onclick="setUserPlan('${u.id}','pro')">Make Pro</button>`}</td>
+    </tr>`).join("") || `<tr><td colspan="7" class="text-muted">No users match.</td></tr>`;
+}
+
+async function setUserPlan(id, plan) {
+  const u = adminUsers.find(x => x.id === id);
+  const msg = plan === "pro" ? `Give ${u.username} Pro for one year?` : `Move ${u.username} back to the free plan?`;
+  if (!confirm(msg)) return;
+  await api(`/api/admin/users/${id}/plan`, { method: "POST", body: { plan } });
+  loadAdminUsers();
+}
 
 // ── Dashboard ────────────────────────────────────────────────────────────────
 
@@ -677,8 +794,9 @@ async function generateCards() {
             <div class="card-preview-def">${esc(c.definition)}</div>
           </div>`).join("");
     }
+    refreshMe();
   } catch (e) {
-    alert(e.message || "Failed to generate cards. Try again.");
+    handleMagicError(e, "Failed to generate cards. Try again.");
   } finally {
     document.getElementById("magic-loading").style.display = "none";
     document.getElementById("magic-cards-btn").disabled = false;
@@ -702,8 +820,9 @@ async function generateSummary() {
     const box = document.getElementById("magic-summary-result");
     box.style.display = "block";
     box.innerHTML = markdownToHtml(res.summary);
+    refreshMe();
   } catch (e) {
-    alert(e.message || "Failed to generate summary. Try again.");
+    handleMagicError(e, "Failed to generate summary. Try again.");
   } finally {
     document.getElementById("magic-loading").style.display = "none";
     document.getElementById("magic-summary-btn").disabled = false;
