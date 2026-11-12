@@ -103,7 +103,7 @@ function openUpgrade(reason) {
   document.getElementById("upgrade-reason").textContent =
     reason || `You get ${me.magic.limit} free Magic Notes each month.`;
   document.getElementById("upgrade-perks").innerHTML = `
-    <li><strong>${me.pro_magic_per_year} Magic Notes</strong> per year (flashcards or study guides)</li>
+    <li><strong>${me.pro_magic_per_year} Magic Notes</strong> per year (flashcards, study guides or practice tests)</li>
     <li><strong>${me.pro_tutor_per_month} AI Tutor questions</strong> per month</li>
     <li>Only <strong>${esc(me.pro_price)}</strong></li>`;
   const done = me.upgrade_requested && !me.payment_link;
@@ -803,6 +803,7 @@ async function generateCards() {
     if (res.id) {
       showSetDetail(res.id);
     } else {
+      clearMagicResults();
       document.getElementById("magic-result").style.display = "block";
       document.getElementById("magic-cards-result").innerHTML = `
         <h3 style="margin-bottom:12px">${res.cards.length} cards generated</h3>` +
@@ -834,6 +835,7 @@ async function generateSummary() {
       method: "POST",
       body: { notes }
     });
+    clearMagicResults();
     document.getElementById("magic-result").style.display = "block";
     const box = document.getElementById("magic-summary-result");
     box.style.display = "block";
@@ -845,6 +847,112 @@ async function generateSummary() {
     document.getElementById("magic-loading").style.display = "none";
     document.getElementById("magic-summary-btn").disabled = false;
   }
+}
+
+// ── Magic Notes: practice test ───────────────────────────────────────────────
+
+let practiceTest = [];
+
+function clearMagicResults() {
+  document.getElementById("magic-summary-result").style.display = "none";
+  document.getElementById("magic-cards-result").innerHTML = "";
+  document.getElementById("magic-test-result").style.display = "none";
+}
+
+async function generatePracticeTest() {
+  const notes = document.getElementById("magic-notes").value.trim();
+  const num = parseInt(document.getElementById("magic-test-num").value);
+  if (!notes || notes.length < 20) return alert("Paste at least a few sentences of notes.");
+
+  const btn = document.getElementById("magic-test-btn");
+  document.getElementById("magic-loading").style.display = "flex";
+  document.getElementById("magic-result").style.display = "none";
+  btn.disabled = true;
+
+  try {
+    const res = await api("/api/generate-test", { method: "POST", body: { notes, num_questions: num } });
+    practiceTest = res.questions;
+    clearMagicResults();
+    document.getElementById("magic-result").style.display = "block";
+    renderPracticeTest();
+    refreshMe();
+  } catch (e) {
+    handleAIError(e, "Failed to generate the practice test. Try again.");
+  } finally {
+    document.getElementById("magic-loading").style.display = "none";
+    btn.disabled = false;
+  }
+}
+
+function renderPracticeTest() {
+  const box = document.getElementById("magic-test-result");
+  box.style.display = "block";
+  box.innerHTML = `
+    <h3 style="margin-bottom:12px">Practice test · ${practiceTest.length} questions</h3>
+    <form id="practice-form" onsubmit="submitPracticeTest(event)">
+      <div class="practice-questions">
+        ${practiceTest.map((q, i) => `
+          <div class="test-q" id="pq-${i}">
+            <div class="test-q-num">Question ${i + 1} of ${practiceTest.length}</div>
+            <div class="test-q-prompt">${esc(q.question)}</div>
+            <div class="test-q-choices">
+              ${q.options.map((o, j) => `
+                <label class="test-q-choice" id="pq-${i}-${j}">
+                  <input type="radio" name="pq-${i}" value="${j}"> <span>${esc(o)}</span>
+                </label>`).join("")}
+            </div>
+            <div class="practice-feedback" id="pq-${i}-fb" style="display:none"></div>
+          </div>`).join("")}
+      </div>
+      <button type="submit" class="btn-primary btn-lg">Submit test</button>
+    </form>
+    <div id="practice-score" class="practice-score" style="display:none"></div>`;
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function submitPracticeTest(e) {
+  e.preventDefault();
+  const unanswered = practiceTest.filter((_, i) => !document.querySelector(`input[name="pq-${i}"]:checked`)).length;
+  if (unanswered && !confirm(`${unanswered} question${unanswered > 1 ? "s are" : " is"} unanswered. Submit anyway?`)) return;
+
+  let score = 0;
+  practiceTest.forEach((q, i) => {
+    const picked = document.querySelector(`input[name="pq-${i}"]:checked`);
+    const pick = picked ? parseInt(picked.value) : -1;
+    const right = pick === q.answer;
+    if (right) score++;
+    document.getElementById(`pq-${i}`).classList.add(right ? "correct-q" : "wrong-q");
+    document.getElementById(`pq-${i}-${q.answer}`).classList.add("choice-correct");
+    if (pick >= 0 && !right) document.getElementById(`pq-${i}-${pick}`).classList.add("choice-wrong");
+    document.querySelectorAll(`input[name="pq-${i}"]`).forEach(r => r.disabled = true);
+    const fb = document.getElementById(`pq-${i}-fb`);
+    fb.style.display = "block";
+    fb.innerHTML = `<strong>${right ? "Correct" : pick < 0 ? "Not answered" : "Incorrect"}.</strong> ` +
+      (right ? "" : `Answer: ${esc(q.options[q.answer])}. `) + esc(q.explanation);
+  });
+
+  const pct = Math.round(score / practiceTest.length * 100);
+  const form = document.getElementById("practice-form");
+  form.querySelector("button[type=submit]").style.display = "none";
+  const scoreEl = document.getElementById("practice-score");
+  scoreEl.style.display = "block";
+  scoreEl.innerHTML = `
+    <h3>${score} / ${practiceTest.length} · ${pct}%</h3>
+    <p class="text-muted">${pct >= 90 ? "Excellent — you know this material." : pct >= 70 ? "Good work. Review the ones you missed." : "Keep at it. Read the explanations above and try again."}</p>
+    <div class="magic-actions" style="justify-content:center;margin-top:12px">
+      <button class="btn-primary" style="width:auto" onclick="retakePracticeTest()">Retake (shuffled)</button>
+    </div>`;
+  scoreEl.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+function retakePracticeTest() {
+  // Reshuffle questions and options locally; no new AI call, so no Magic Note used
+  practiceTest = shuffle(practiceTest).map(q => {
+    const correct = q.options[q.answer];
+    const options = shuffle(q.options);
+    return { ...q, options, answer: options.indexOf(correct) };
+  });
+  renderPracticeTest();
 }
 
 function markdownToHtml(md) {
@@ -970,7 +1078,7 @@ async function explainCard(term, definition, btn) {
 const WALKTHROUGH_STEPS = [
   { title: "Welcome to StudyBlitz!", desc: "Let's take a quick tour of everything you can do. This will only take a moment." },
   { title: "Create Study Sets", desc: "Click '+ Create' to build flashcard sets. Type terms and definitions, or bulk import from your notes using tab or semicolon-separated text." },
-  { title: "Magic Notes (AI)", desc: "Paste your class notes, textbook text, or lecture content into Magic Notes. AI will instantly generate flashcards and study guides for you." },
+  { title: "Magic Notes (AI)", desc: "Paste your class notes, textbook text, or lecture content into Magic Notes. AI will instantly generate flashcards, study guides and multiple-choice practice tests for you." },
   { title: "Study Modes", desc: "Open any set to study with 4 modes:\n\n- Flashcards — flip through cards, star favorites\n- Learn — multiple choice + typed answers\n- Test — full timed quiz\n- Match — pair terms with definitions" },
   { title: "Spaced Repetition", desc: "StudyBlitz tracks what you know and what you don't. Cards you get wrong come back sooner. Cards you master get spaced out. The progress bar shows your mastery." },
   { title: "AI Tutor", desc: "Click 'AI Tutor' anytime to chat with an AI study assistant. Ask it to explain concepts, help with homework, or quiz you on any topic." },

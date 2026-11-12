@@ -908,6 +908,85 @@ Notes:
     return jsonify(ok=True, summary=summary)
 
 
+def parse_ai_json(text):
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+    return json.loads(text)
+
+
+def clean_test_questions(raw):
+    """Validate AI output into [{question, options[4], answer, explanation}] with shuffled options."""
+    if not isinstance(raw, list):
+        raise ValueError("Not a list")
+    questions = []
+    for q in raw:
+        if not isinstance(q, dict):
+            continue
+        prompt = str(q.get("question") or "").strip()
+        options = q.get("options")
+        answer = q.get("answer")
+        if not prompt or not isinstance(options, list) or len(options) != 4:
+            continue
+        options = [str(o).strip() for o in options]
+        if not all(options) or len(set(o.lower() for o in options)) != 4:
+            continue
+        if isinstance(answer, bool) or not isinstance(answer, int) or not 0 <= answer < 4:
+            continue
+        correct = options[answer]
+        random.shuffle(options)  # models tend to favour one answer position
+        questions.append({
+            "question": prompt,
+            "options": options,
+            "answer": options.index(correct),
+            "explanation": str(q.get("explanation") or "").strip(),
+        })
+    if not questions:
+        raise ValueError("No questions")
+    return questions
+
+
+@app.route("/api/generate-test", methods=["POST"])
+@login_required
+@require_ai
+@require_magic_quota
+def api_generate_test():
+    """Magic Notes: generate a multiple-choice practice test from notes."""
+    d = request.get_json(force=True)
+    notes = (d.get("notes") or "").strip()
+    try:
+        num = max(5, min(int(d.get("num_questions", 10)), 30))
+    except (TypeError, ValueError):
+        num = 10
+    if not notes or len(notes) < 20:
+        return jsonify(error="Paste at least a few sentences of notes."), 400
+    if len(notes) > MAX_NOTES_CHARS:
+        return jsonify(error=f"Notes are too long — keep them under {MAX_NOTES_CHARS:,} characters."), 400
+
+    text = ai_text(
+        max_tokens=12000,
+        messages=[{"role": "user", "content": f"""You are a teacher writing a multiple-choice practice test. Write exactly {num} questions based only on these notes.
+
+- Cover the most important concepts, spread across the whole of the notes.
+- Mix recall questions with ones that test understanding or application.
+- Each question has exactly 4 options and one clearly correct answer.
+- Wrong options should be plausible to someone who hasn't studied, but clearly wrong to someone who has. Avoid "all of the above" and "none of the above".
+- Options should be similar in length and style so the answer isn't obvious from its form.
+- The explanation (1-2 sentences) says why the correct answer is right.
+
+Return ONLY a JSON array, no other text. Each item:
+{{"question": "...", "options": ["...", "...", "...", "..."], "answer": <index 0-3 of the correct option>, "explanation": "..."}}
+
+Notes:
+{notes}"""}],
+    )
+    try:
+        questions = clean_test_questions(parse_ai_json(text))
+    except Exception:
+        return jsonify(error="AI returned invalid format. Try again."), 500
+    record_usage("magic")
+    return jsonify(ok=True, questions=questions)
+
+
 @app.route("/api/chat", methods=["POST"])
 @login_required
 @require_ai

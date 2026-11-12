@@ -270,3 +270,15 @@ h1,h2,h3 { font-weight: 700; }
 .admin-table th { text-align: left; padding: 10px 12px; color: var(--text-muted); font-size: 12px; text-transform: uppercase; border-bottom: 1px solid var(--border); background: var(--bg-card); }
 .admin-table td { padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .admin-table .btn-primary, .admin-table .btn-secondary { width: auto; white-space: nowrap; }
+
+/* Magic Notes practice test */
+.magic-options { display: flex; flex-wrap: wrap; gap: 16px; }
+.magic-actions { flex-wrap: wrap; }
+.practice-questions { display: flex; flex-direction: column; gap: 16px; margin-bottom: 16px; }
+.test-q-choice.choice-correct { border-color: var(--success); background: rgba(34,197,94,0.1); }
+.test-q-choice.choice-wrong { border-color: var(--danger); background: rgba(239,68,68,0.1); }
+.test-q-choice:has(input:disabled) { cursor: default; }
+.practice-feedback { margin-top: 10px; font-size: 14px; color: var(--text-muted); line-height: 1.5; }
+.practice-feedback strong { color: var(--text); }
+.practice-score { text-align: center; padding: 24px 0; }
+.practice-score h3 { font-size: 26px; margin-bottom: 8px; }
