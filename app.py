@@ -478,10 +478,18 @@ def api_admin_users():
 def api_admin_set_plan(uid):
     d = request.get_json(force=True)
     plan = d.get("plan")
-    if plan not in ("free", "pro"):
+    if plan not in ("free", "pro", "comp"):
         return jsonify(error="Invalid plan"), 400
     if plan == "pro":
         expires = activate_pro(uid)
+    elif plan == "comp":
+        # Complimentary access: Pro with no expiry, no payment needed
+        expires = None
+        db = get_db()
+        db.execute("UPDATE users SET plan='pro', plan_expires=NULL WHERE id=?", (uid,))
+        db.execute("DELETE FROM upgrade_requests WHERE user_id=?", (uid,))
+        db.commit()
+        plan = "pro"
     else:
         expires = None
         db = get_db()

@@ -182,17 +182,20 @@ function renderAdminUsers() {
       <td>${u.set_count}</td>
       <td>${u.magic_month} / ${u.magic_total}</td>
       <td>${u.tutor_month}</td>
-      <td>${u.plan === "pro" ? `<span class="plan-badge">PRO</span><div class="text-muted">until ${day(u.plan_expires)}</div>`
+      <td>${u.plan === "pro" ? `<span class="plan-badge">PRO</span><div class="text-muted">${u.plan_expires ? "until " + day(u.plan_expires) : "Free access"}</div>`
             : u.upgrade_requested_at ? `Free<div class="text-warning">Requested ${day(u.upgrade_requested_at)}</div>` : "Free"}</td>
       <td>${u.plan === "pro"
             ? `<button class="btn-secondary btn-sm" onclick="setUserPlan('${u.id}','free')">Set free</button>`
-            : `<button class="btn-primary btn-sm" onclick="setUserPlan('${u.id}','pro')">Make Pro</button>`}</td>
+            : `<button class="btn-primary btn-sm" onclick="setUserPlan('${u.id}','pro')">Make Pro (1 yr)</button>
+               <button class="btn-secondary btn-sm" onclick="setUserPlan('${u.id}','comp')">Give free access</button>`}</td>
     </tr>`).join("") || `<tr><td colspan="8" class="text-muted">No users match.</td></tr>`;
 }
 
 async function setUserPlan(id, plan) {
   const u = adminUsers.find(x => x.id === id);
-  const msg = plan === "pro" ? `Give ${u.username} Pro for one year?` : `Move ${u.username} back to the free plan?`;
+  const msg = plan === "pro" ? `Give ${u.username} Pro for one year?`
+    : plan === "comp" ? `Give ${u.username} free AI access (Pro, no expiry, no payment)?`
+    : `Move ${u.username} back to the free plan?`;
   if (!confirm(msg)) return;
   await api(`/api/admin/users/${id}/plan`, { method: "POST", body: { plan } });
   loadAdminUsers();
