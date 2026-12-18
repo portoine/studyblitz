@@ -7,12 +7,12 @@ let me = null;
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 async function api(url, opts = {}) {
-  if (opts.body && typeof opts.body === "object") {
+  if (opts.body && typeof opts.body === "object" && !(opts.body instanceof FormData)) {
     opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
     opts.body = JSON.stringify(opts.body);
   }
   const res = await fetch(url, opts);
-  const data = await res.json();
+  const data = await res.json().catch(() => ({ error: `Request failed (${res.status})` }));
   if (!res.ok && data.error) {
     const err = new Error(data.error);
     err.data = data;
@@ -786,6 +786,84 @@ function levenshtein(a, b) {
 }
 
 // ── Magic Notes ──────────────────────────────────────────────────────────────
+
+function setMagicLoading(on, text = "AI is analyzing your notes...") {
+  document.getElementById("magic-loading").style.display = on ? "flex" : "none";
+  document.getElementById("magic-loading-text").textContent = text;
+  document.querySelectorAll(".magic-actions button").forEach(b => b.disabled = on);
+}
+
+async function uploadMagicFile(file) {
+  if (!file) return;
+  const zone = document.getElementById("magic-upload");
+  const status = document.getElementById("magic-upload-status");
+  status.className = "magic-upload-status";
+  status.textContent = `Reading ${file.name}...`;
+  zone.classList.add("busy");
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await api("/api/extract-text", { method: "POST", body: form });
+    document.getElementById("magic-notes").value = res.text;
+    const titleEl = document.getElementById("magic-title");
+    if (!titleEl.value.trim()) titleEl.value = res.title;
+    status.textContent = `✓ ${res.filename}` + (res.truncated ? " (long file — only the first part was used)" : "");
+    zone.classList.remove("busy");
+    generateAll();
+  } catch (e) {
+    status.className = "magic-upload-status error";
+    status.textContent = e.message && !e.message.includes("JSON") ? e.message : "Couldn't upload that file. Try again.";
+  } finally {
+    zone.classList.remove("busy");
+  }
+}
+
+async function generateAll() {
+  const notes = document.getElementById("magic-notes").value.trim();
+  const title = document.getElementById("magic-title").value.trim();
+  if (!notes || notes.length < 20) return alert("Upload a file or paste at least a few sentences of notes.");
+
+  setMagicLoading(true, "Creating your study notes, flashcards and practice test... (this can take up to a minute)");
+  document.getElementById("magic-result").style.display = "none";
+  try {
+    const res = await api("/api/generate-all", {
+      method: "POST",
+      body: {
+        notes, title,
+        num_cards: parseInt(document.getElementById("magic-num").value),
+        num_questions: parseInt(document.getElementById("magic-test-num").value),
+      },
+    });
+    clearMagicResults();
+    document.getElementById("magic-result").style.display = "block";
+    if (res.summary) {
+      const box = document.getElementById("magic-summary-result");
+      box.style.display = "block";
+      box.innerHTML = `<h3>Study notes</h3>` + markdownToHtml(res.summary);
+    }
+    if (res.set_id) {
+      document.getElementById("magic-cards-result").innerHTML = `
+        <div class="magic-set-link">
+          <div><strong>${res.cards.length} flashcards saved</strong>
+            <div class="text-muted">${esc(title || "Magic Notes")}</div></div>
+          <button class="btn-primary btn-sm" style="width:auto" onclick="showSetDetail('${res.set_id}')">Study flashcards</button>
+        </div>`;
+    }
+    if (res.questions) {
+      practiceTest = res.questions;
+      renderPracticeTest();
+    }
+    if (res.failed && res.failed.length) {
+      const names = { summary: "study notes", cards: "flashcards", questions: "practice test" };
+      alert(`The ${res.failed.map(k => names[k]).join(" and ")} couldn't be generated this time. Use the buttons to try again.`);
+    }
+    refreshMe();
+  } catch (e) {
+    handleAIError(e, "Failed to generate. Try again.");
+  } finally {
+    setMagicLoading(false);
+  }
+}
 
 async function generateCards() {
   const notes = document.getElementById("magic-notes").value.trim();

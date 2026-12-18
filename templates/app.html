@@ -182,10 +182,22 @@
   <!-- Magic Notes -->
   <section id="view-magic" class="view" style="display:none">
     <h2>Magic Notes</h2>
-    <p class="text-muted" style="margin-bottom:12px">Paste your class notes, textbook text, or any study material. AI will instantly generate flashcards, a study guide, or a multiple-choice practice test.</p>
+    <p class="text-muted" style="margin-bottom:12px">Upload a lecture file or paste your notes. AI turns it into study notes, a flashcard set and a multiple-choice practice test.</p>
     <div class="magic-quota" id="magic-quota"></div>
     <div class="magic-form">
       <input type="text" id="magic-title" placeholder="Set title (e.g. Bio Ch. 5 — Cell Division)" class="magic-input">
+      <label class="magic-upload" id="magic-upload"
+             ondragover="event.preventDefault(); this.classList.add('dragover')"
+             ondragleave="this.classList.remove('dragover')"
+             ondrop="event.preventDefault(); this.classList.remove('dragover'); uploadMagicFile(event.dataTransfer.files[0])">
+        <input type="file" id="magic-file" hidden
+               accept=".pdf,.pptx,.docx,.xlsx,.txt,.md,.csv,.rtf,.html,.htm,.png,.jpg,.jpeg,.webp,.gif"
+               onchange="uploadMagicFile(this.files[0]); this.value=''">
+        <strong>Upload a lecture or document</strong>
+        <span class="text-muted">Drop a file here or click to choose — PDF, PowerPoint, Word, Excel, text or a photo of your notes</span>
+        <span class="magic-upload-status" id="magic-upload-status"></span>
+      </label>
+      <div class="magic-or text-muted">or paste your notes</div>
       <textarea id="magic-notes" rows="10" placeholder="Paste your notes here... (lecture notes, textbook excerpts, article text, etc.)"></textarea>
       <div class="magic-options">
         <label class="text-muted">Number of cards:
@@ -208,13 +220,14 @@
         </label>
       </div>
       <div class="magic-actions">
-        <button class="btn-primary" onclick="generateCards()" id="magic-cards-btn" style="width:auto">Generate Flashcards</button>
-        <button class="btn-secondary" onclick="generateSummary()" id="magic-summary-btn">Generate Study Guide</button>
-        <button class="btn-secondary" onclick="generatePracticeTest()" id="magic-test-btn">Generate Practice Test</button>
+        <button class="btn-primary" onclick="generateAll()" id="magic-all-btn" style="width:auto">Generate Everything</button>
+        <button class="btn-secondary" onclick="generateCards()" id="magic-cards-btn">Flashcards only</button>
+        <button class="btn-secondary" onclick="generateSummary()" id="magic-summary-btn">Study notes only</button>
+        <button class="btn-secondary" onclick="generatePracticeTest()" id="magic-test-btn">Practice test only</button>
       </div>
       <div id="magic-loading" class="magic-loading" style="display:none">
         <div class="spinner"></div>
-        <span>AI is analyzing your notes...</span>
+        <span id="magic-loading-text">AI is analyzing your notes...</span>
       </div>
       <div id="magic-result" style="display:none">
         <div id="magic-summary-result" class="magic-summary-box" style="display:none"></div>

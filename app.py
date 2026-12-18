@@ -13,6 +13,11 @@ import logging
 import hmac
 import hashlib
 import time
+import io
+import re
+import html
+import base64
+from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -34,6 +39,8 @@ if _env_path.exists():
             os.environ.setdefault(k.strip(), v.strip())
 
 app = Flask(__name__)
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", 25))
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
 IS_PRODUCTION = os.environ.get("FLASK_ENV") == "production"
 app.secret_key = os.environ.get("SECRET_KEY")
 if not app.secret_key:
@@ -825,6 +832,110 @@ def handle_ai_error(e):
     return jsonify(error="The AI service is busy right now. Please try again in a moment."), 503
 
 
+CARDS_PROMPT = """You are a study assistant. Create exactly {num} flashcards from these notes.
+Each flashcard should test one key concept, term, or fact.
+
+Return ONLY a JSON array of objects with "term" and "definition" keys. No other text.
+Keep terms concise (1-8 words). Keep definitions clear and complete but brief (1-2 sentences).
+
+Notes:
+{notes}"""
+
+SUMMARY_PROMPT = """Create concise study notes from this material. Format it with:
+- A brief overview (2-3 sentences)
+- Key concepts as bullet points with bold terms
+- Important relationships or connections between concepts
+- Quick-review questions at the end (3-5 questions)
+
+Use markdown formatting. Be thorough but concise.
+
+Notes:
+{notes}"""
+
+TEST_PROMPT = """You are a teacher writing a multiple-choice practice test. Write exactly {num} questions based only on these notes.
+
+- Cover the most important concepts, spread across the whole of the notes.
+- Mix recall questions with ones that test understanding or application.
+- Each question has exactly 4 options and one clearly correct answer.
+- Wrong options should be plausible to someone who hasn't studied, but clearly wrong to someone who has. Avoid "all of the above" and "none of the above".
+- Options should be similar in length and style so the answer isn't obvious from its form.
+- The explanation (1-2 sentences) says why the correct answer is right.
+
+Return ONLY a JSON array, no other text. Each item:
+{{"question": "...", "options": ["...", "...", "...", "..."], "answer": <index 0-3 of the correct option>, "explanation": "..."}}
+
+Notes:
+{notes}"""
+
+
+def parse_ai_json(text):
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+    return json.loads(text)
+
+
+def make_cards(notes, num):
+    """Ask the AI for flashcards; raises ValueError on bad output."""
+    text = ai_text(max_tokens=10000, messages=[{"role": "user", "content": CARDS_PROMPT.format(num=num, notes=notes)}])
+    try:
+        cards = parse_ai_json(text)
+    except Exception:
+        raise ValueError("bad json")
+    if not isinstance(cards, list):
+        raise ValueError("Not a list")
+    cards = [
+        {"term": str(c["term"]).strip(), "definition": str(c["definition"]).strip()}
+        for c in cards if isinstance(c, dict) and c.get("term") and c.get("definition")
+    ]
+    if not cards:
+        raise ValueError("No cards")
+    return cards
+
+
+def make_summary(notes):
+    return ai_text(max_tokens=8000, messages=[{"role": "user", "content": SUMMARY_PROMPT.format(notes=notes)}])
+
+
+def make_test(notes, num):
+    text = ai_text(max_tokens=12000, messages=[{"role": "user", "content": TEST_PROMPT.format(num=num, notes=notes)}])
+    try:
+        raw = parse_ai_json(text)
+    except Exception:
+        raise ValueError("bad json")
+    return clean_test_questions(raw)
+
+
+def save_card_set(title, cards, description="Generated from notes with AI"):
+    db = get_db()
+    sid = uuid.uuid4().hex[:12]
+    db.execute(
+        "INSERT INTO sets(id,user_id,title,description) VALUES(?,?,?,?)",
+        (sid, session["user_id"], title, description),
+    )
+    for i, c in enumerate(cards):
+        db.execute(
+            "INSERT INTO cards(id,set_id,term,definition,position) VALUES(?,?,?,?,?)",
+            (uuid.uuid4().hex[:12], sid, c["term"], c["definition"], i),
+        )
+    db.commit()
+    return sid
+
+
+def notes_error(notes):
+    if not notes or len(notes) < 20:
+        return "Paste at least a few sentences of notes."
+    if len(notes) > MAX_NOTES_CHARS:
+        return f"Notes are too long — keep them under {MAX_NOTES_CHARS:,} characters."
+    return None
+
+
+def clamp_int(value, default, lo, hi):
+    try:
+        return max(lo, min(int(value), hi))
+    except (TypeError, ValueError):
+        return default
+
+
 @app.route("/api/generate-cards", methods=["POST"])
 @login_required
 @require_ai
@@ -834,55 +945,16 @@ def api_generate_cards():
     d = request.get_json(force=True)
     notes = (d.get("notes") or "").strip()
     title = (d.get("title") or "").strip()
-    num_cards = min(int(d.get("num_cards", 20)), 50)
-    if not notes or len(notes) < 20:
-        return jsonify(error="Paste at least a few sentences of notes."), 400
-    if len(notes) > MAX_NOTES_CHARS:
-        return jsonify(error=f"Notes are too long — keep them under {MAX_NOTES_CHARS:,} characters."), 400
-
-    text = ai_text(
-        max_tokens=10000,
-        messages=[{"role": "user", "content": f"""You are a study assistant. Create exactly {num_cards} flashcards from these notes.
-Each flashcard should test one key concept, term, or fact.
-
-Return ONLY a JSON array of objects with "term" and "definition" keys. No other text.
-Keep terms concise (1-8 words). Keep definitions clear and complete but brief (1-2 sentences).
-
-Notes:
-{notes}"""}],
-    )
+    num_cards = clamp_int(d.get("num_cards"), 20, 5, 50)
+    if err := notes_error(notes):
+        return jsonify(error=err), 400
     try:
-        if text.startswith("```"):
-            text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        cards = json.loads(text)
-        if not isinstance(cards, list):
-            raise ValueError("Not a list")
-        cards = [
-            {"term": str(c["term"]).strip(), "definition": str(c["definition"]).strip()}
-            for c in cards if isinstance(c, dict) and c.get("term") and c.get("definition")
-        ]
-        if not cards:
-            raise ValueError("No cards")
-    except Exception:
+        cards = make_cards(notes, num_cards)
+    except ValueError:
         return jsonify(error="AI returned invalid format. Try again."), 500
     record_usage("magic")
-
-    # auto-create the set if title provided
     if title:
-        db = get_db()
-        sid = uuid.uuid4().hex[:12]
-        db.execute(
-            "INSERT INTO sets(id,user_id,title,description) VALUES(?,?,?,?)",
-            (sid, session["user_id"], title, "Generated from notes with AI"),
-        )
-        for i, c in enumerate(cards):
-            db.execute(
-                "INSERT INTO cards(id,set_id,term,definition,position) VALUES(?,?,?,?,?)",
-                (uuid.uuid4().hex[:12], sid, c["term"], c["definition"], i),
-            )
-        db.commit()
-        return jsonify(ok=True, id=sid, cards=cards)
-
+        return jsonify(ok=True, id=save_card_set(title, cards), cards=cards)
     return jsonify(ok=True, cards=cards)
 
 
@@ -894,32 +966,11 @@ def api_generate_summary():
     """Generate a study guide summary from notes."""
     d = request.get_json(force=True)
     notes = (d.get("notes") or "").strip()
-    if not notes or len(notes) < 20:
-        return jsonify(error="Paste at least a few sentences of notes."), 400
-    if len(notes) > MAX_NOTES_CHARS:
-        return jsonify(error=f"Notes are too long — keep them under {MAX_NOTES_CHARS:,} characters."), 400
-
-    summary = ai_text(
-        max_tokens=8000,
-        messages=[{"role": "user", "content": f"""Create a concise study guide from these notes. Format it with:
-- A brief overview (2-3 sentences)
-- Key concepts as bullet points with bold terms
-- Important relationships or connections between concepts
-- Quick-review questions at the end (3-5 questions)
-
-Use markdown formatting. Be thorough but concise.
-
-Notes:
-{notes}"""}],
-    )
+    if err := notes_error(notes):
+        return jsonify(error=err), 400
+    summary = make_summary(notes)
     record_usage("magic")
     return jsonify(ok=True, summary=summary)
-
-
-def parse_ai_json(text):
-    if text.startswith("```"):
-        text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-    return json.loads(text)
 
 
 def clean_test_questions(raw):
@@ -961,38 +1012,204 @@ def api_generate_test():
     """Magic Notes: generate a multiple-choice practice test from notes."""
     d = request.get_json(force=True)
     notes = (d.get("notes") or "").strip()
+    num = clamp_int(d.get("num_questions"), 10, 5, 30)
+    if err := notes_error(notes):
+        return jsonify(error=err), 400
     try:
-        num = max(5, min(int(d.get("num_questions", 10)), 30))
-    except (TypeError, ValueError):
-        num = 10
-    if not notes or len(notes) < 20:
-        return jsonify(error="Paste at least a few sentences of notes."), 400
-    if len(notes) > MAX_NOTES_CHARS:
-        return jsonify(error=f"Notes are too long — keep them under {MAX_NOTES_CHARS:,} characters."), 400
-
-    text = ai_text(
-        max_tokens=12000,
-        messages=[{"role": "user", "content": f"""You are a teacher writing a multiple-choice practice test. Write exactly {num} questions based only on these notes.
-
-- Cover the most important concepts, spread across the whole of the notes.
-- Mix recall questions with ones that test understanding or application.
-- Each question has exactly 4 options and one clearly correct answer.
-- Wrong options should be plausible to someone who hasn't studied, but clearly wrong to someone who has. Avoid "all of the above" and "none of the above".
-- Options should be similar in length and style so the answer isn't obvious from its form.
-- The explanation (1-2 sentences) says why the correct answer is right.
-
-Return ONLY a JSON array, no other text. Each item:
-{{"question": "...", "options": ["...", "...", "...", "..."], "answer": <index 0-3 of the correct option>, "explanation": "..."}}
-
-Notes:
-{notes}"""}],
-    )
-    try:
-        questions = clean_test_questions(parse_ai_json(text))
-    except Exception:
+        questions = make_test(notes, num)
+    except ValueError:
         return jsonify(error="AI returned invalid format. Try again."), 500
     record_usage("magic")
     return jsonify(ok=True, questions=questions)
+
+
+@app.route("/api/generate-all", methods=["POST"])
+@login_required
+@require_ai
+@require_magic_quota
+def api_generate_all():
+    """Magic Notes: study notes + flashcard set + practice test in one go (one Magic Notes use)."""
+    d = request.get_json(force=True)
+    notes = (d.get("notes") or "").strip()
+    title = (d.get("title") or "").strip() or "Magic Notes"
+    num_cards = clamp_int(d.get("num_cards"), 20, 5, 50)
+    num_q = clamp_int(d.get("num_questions"), 10, 5, 30)
+    if err := notes_error(notes):
+        return jsonify(error=err), 400
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = {
+            "summary": pool.submit(make_summary, notes),
+            "cards": pool.submit(make_cards, notes, num_cards),
+            "questions": pool.submit(make_test, notes, num_q),
+        }
+        results, failed = {}, []
+        for key, fut in jobs.items():
+            try:
+                results[key] = fut.result()
+            except AIRefusal:
+                raise
+            except (ValueError, anthropic.APIError):
+                logging.exception("generate-all: %s failed", key)
+                failed.append(key)
+    if len(failed) == 3:
+        return jsonify(error="The AI couldn't process this material. Try again."), 500
+
+    record_usage("magic")
+    out = {"ok": True, "failed": failed, "summary": results.get("summary"),
+           "questions": results.get("questions"), "cards": results.get("cards")}
+    if "cards" in results:
+        out["set_id"] = save_card_set(title, results["cards"], "Generated from an uploaded file with AI")
+    return jsonify(out)
+
+
+@app.errorhandler(413)
+def handle_too_large(e):
+    return jsonify(error=f"That file is too big — the limit is {MAX_UPLOAD_MB} MB."), 413
+
+
+# ── File upload → text ───────────────────────────────────────────────────────
+
+TEXT_EXTS = {".txt", ".md", ".markdown", ".csv", ".tsv", ".html", ".htm", ".rtf", ".json", ".tex"}
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+               ".webp": "image/webp", ".gif": "image/gif"}
+LEGACY_EXTS = {".doc": ".docx", ".ppt": ".pptx", ".xls": ".xlsx"}
+MEDIA_EXTS = {".mp3", ".m4a", ".wav", ".mp4", ".mov", ".webm", ".ogg", ".aac"}
+
+
+def extract_pdf(data):
+    from pypdf import PdfReader
+    reader = PdfReader(io.BytesIO(data))
+    return "\n\n".join((page.extract_text() or "").strip() for page in reader.pages)
+
+
+def extract_docx(data):
+    import docx
+    doc = docx.Document(io.BytesIO(data))
+    parts = [p.text for p in doc.paragraphs if p.text.strip()]
+    for table in doc.tables:
+        for row in table.rows:
+            cells = [c.text.strip() for c in row.cells if c.text.strip()]
+            if cells:
+                parts.append(" | ".join(cells))
+    return "\n".join(parts)
+
+
+def extract_pptx(data):
+    from pptx import Presentation
+    prs = Presentation(io.BytesIO(data))
+    slides = []
+    for i, slide in enumerate(prs.slides, 1):
+        lines = []
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                lines += [p.text for p in shape.text_frame.paragraphs if p.text.strip()]
+            elif getattr(shape, "has_table", False) and shape.has_table:
+                for row in shape.table.rows:
+                    cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                    if cells:
+                        lines.append(" | ".join(cells))
+        if slide.has_notes_slide:
+            note = slide.notes_slide.notes_text_frame.text.strip()
+            if note:
+                lines.append(f"Speaker notes: {note}")
+        if lines:
+            slides.append(f"Slide {i}:\n" + "\n".join(lines))
+    return "\n\n".join(slides)
+
+
+def extract_xlsx(data):
+    from openpyxl import load_workbook
+    wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    parts = []
+    for ws in wb.worksheets:
+        rows = [" | ".join(str(v) for v in row if v is not None) for row in ws.iter_rows(values_only=True)]
+        rows = [r for r in rows if r.strip()]
+        if rows:
+            parts.append(f"Sheet {ws.title}:\n" + "\n".join(rows))
+    return "\n\n".join(parts)
+
+
+def extract_plain(data, ext):
+    text = data.decode("utf-8", errors="replace")
+    if ext in (".html", ".htm"):
+        text = re.sub(r"(?is)<(script|style).*?</\1>", " ", text)
+        text = html.unescape(re.sub(r"<[^>]+>", " ", text))
+    elif ext == ".rtf":
+        text = re.sub(r"\\'[0-9a-f]{2}|\\[a-z]+-?\d* ?|[{}]", "", text)
+    return text
+
+
+def ai_transcribe(block):
+    """Use Claude to read a scanned PDF or a photo of notes."""
+    return ai_text(max_tokens=8000, messages=[{"role": "user", "content": [
+        block,
+        {"type": "text", "text": "Transcribe all the study content in this file as plain text "
+                                 "(headings, bullet points, tables as simple rows, diagram labels). "
+                                 "Output only the transcription."},
+    ]}])
+
+
+@app.route("/api/extract-text", methods=["POST"])
+@login_required
+def api_extract_text():
+    """Turn an uploaded lecture file (PDF, PowerPoint, Word, image, text...) into notes text."""
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return jsonify(error="Choose a file to upload."), 400
+    ext = Path(f.filename).suffix.lower()
+    data = f.read()
+    if not data:
+        return jsonify(error="That file is empty."), 400
+
+    if ext in LEGACY_EXTS:
+        return jsonify(error=f"Old {ext} files aren't supported. Save it as {LEGACY_EXTS[ext]} and upload that."), 400
+    if ext in MEDIA_EXTS:
+        return jsonify(error="Audio and video recordings aren't supported yet. Upload the slides, "
+                             "a transcript or your notes instead."), 400
+    try:
+        if ext == ".pdf":
+            text = extract_pdf(data)
+            if len(text.strip()) < 100:  # probably scanned — let the AI read it
+                if not ai_client:
+                    return jsonify(error="This PDF looks scanned and has no readable text."), 400
+                text = ai_transcribe({"type": "document", "source": {
+                    "type": "base64", "media_type": "application/pdf",
+                    "data": base64.b64encode(data).decode()}})
+        elif ext == ".docx":
+            text = extract_docx(data)
+        elif ext == ".pptx":
+            text = extract_pptx(data)
+        elif ext == ".xlsx":
+            text = extract_xlsx(data)
+        elif ext in IMAGE_TYPES:
+            if not ai_client:
+                return jsonify(error="Reading images needs the AI to be configured."), 503
+            if len(data) > 5 * 1024 * 1024:
+                return jsonify(error="Images must be under 5 MB."), 400
+            text = ai_transcribe({"type": "image", "source": {
+                "type": "base64", "media_type": IMAGE_TYPES[ext],
+                "data": base64.b64encode(data).decode()}})
+        elif ext in TEXT_EXTS or not ext:
+            text = extract_plain(data, ext)
+        else:
+            return jsonify(error=f"{ext} files aren't supported. Try PDF, PowerPoint, Word, Excel, "
+                                 "an image, or a text file."), 400
+    except (AIRefusal, anthropic.APIError):
+        raise
+    except Exception:
+        logging.exception("Failed to read upload %s", f.filename)
+        return jsonify(error="Couldn't read that file. Is it damaged or password-protected?"), 400
+
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n\s*\n+", "\n\n", text).strip()
+    if len(text) < 20:
+        return jsonify(error="Couldn't find any text in that file."), 400
+    truncated = len(text) > MAX_NOTES_CHARS
+    if truncated:
+        text = text[:MAX_NOTES_CHARS]
+    return jsonify(ok=True, text=text, truncated=truncated, filename=f.filename,
+                   title=Path(f.filename).stem.replace("_", " ").strip())
 
 
 @app.route("/api/chat", methods=["POST"])
